@@ -1,3 +1,4 @@
+import { QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   JsonValue,
@@ -6,6 +7,7 @@ import type {
   PluginExcerptItem,
   PluginExcerptSource,
 } from "@tau/plugins";
+import { loadLocalApiKey } from "../src/credentials";
 import { WeReadRuntime, notebookFromEntries } from "../src/runtime";
 import type { ChapterHighlightReview, Metadata } from "../src/service/types";
 import { WeReadSessionExpiredError } from "../src/service/errors";
@@ -17,6 +19,7 @@ function fakeContext() {
   const lifetime = new AbortController();
   lifetimes.push(lifetime);
   const store = new Map<string, JsonValue>();
+  const secrets = new Map<string, string>();
   const rows = new Map<string, PluginExcerptEntry & { source: string; title: string }>();
   let nextId = 1;
   const replaced: string[] = [];
@@ -27,7 +30,11 @@ function fakeContext() {
       const seen = new Set(items.map(item => item.externalId));
       for (const item of items) {
         const prev = rows.get(item.externalId);
-        const ref = prev?.ref ?? { kind: "excerpt", id: nextId++, identity: `fixture:${item.externalId}` };
+        const ref = prev?.ref ?? {
+          kind: "excerpt",
+          id: nextId++,
+          identity: `fixture:${item.externalId}`,
+        };
         rows.set(item.externalId, {
           ref,
           externalId: item.externalId,
@@ -69,10 +76,19 @@ function fakeContext() {
       get: async (key: string) => store.get(key),
       set: async (key: string, value: JsonValue) => void store.set(key, value),
       delete: async (key: string) => void store.delete(key),
+      compareAndDelete: async (key: string, expected: JsonValue) => {
+        if (JSON.stringify(store.get(key)) !== JSON.stringify(expected)) return false;
+        return store.delete(key);
+      },
+    },
+    secrets: {
+      get: async (key: string) => secrets.get(key),
+      set: async (key: string, value: string) => void secrets.set(key, value),
+      delete: async (key: string) => void secrets.delete(key),
     },
     excerpts,
   } as unknown as PluginContext;
-  return { context, store, rows, replaced, excerpts, lifetime };
+  return { context, store, secrets, rows, replaced, excerpts, lifetime };
 }
 
 afterEach(() => {
@@ -447,3 +463,77 @@ describe("WeReadRuntime", () => {
     expect(next.getState().connection).toBe("valid");
   });
 });
+
+describe("旧凭据迁移", () => {
+  it("安全存储失败及并发替换均保留旧值，重试不覆盖已有本机凭据", async () => {
+    const value = fakeContext();
+    value.store.set("apiKey", "legacy");
+    const write = vi.spyOn(value.context.secrets, "set").mockRejectedValueOnce(new Error("locked"));
+    await expect(loadLocalApiKey(value.context)).rejects.toThrow("locked");
+    expect(value.store.get("apiKey")).toBe("legacy");
+    write.mockRestore();
+    const remove = value.context.storage.compareAndDelete!;
+    vi.spyOn(
+      value.context.storage as Required<PluginContext["storage"]>,
+      "compareAndDelete"
+    ).mockImplementationOnce(async (key, expected) => {
+      value.store.set(key, "newer");
+      return remove(key, expected);
+    });
+    await expect(loadLocalApiKey(value.context)).rejects.toThrow("变化");
+    expect(value.store.get("apiKey")).toBe("newer");
+    expect(value.secrets.get("apiKey")).toBe("legacy");
+    expect(await loadLocalApiKey(value.context)).toBe("legacy");
+    expect(value.store.has("apiKey")).toBe(false);
+    expect([...value.secrets.values()].sort()).toEqual(["legacy", "newer"]);
+  });
+
+  it("旧宿主缺条件删除能力时保留原值和本机副本，显式断开也不被旧值重新登录", async () => {
+    const value = fakeContext();
+    value.store.set("apiKey", "legacy");
+    value.secrets.set("apiKey", "");
+    delete value.context.storage.compareAndDelete;
+    await expect(loadLocalApiKey(value.context)).rejects.toThrow("升级 Tau");
+    expect(value.store.get("apiKey")).toBe("legacy");
+    expect(value.secrets.get("apiKey")).toBe("");
+    expect([...value.secrets.values()].sort()).toEqual(["", "legacy"]);
+  });
+});
+
+it("远端书架、偏好和已打开摘录刷新只读本库，不触发外部同步", async () => {
+  vi.useFakeTimers();
+  const value = fakeContext();
+  const current = new WeReadRuntime(value.context);
+  await current.load();
+  const observer = new QueryObserver(current.queryClient, {
+    queryKey: ["book", "R", "none"],
+    queryFn: () => current.loadBook("R"),
+    staleTime: Infinity,
+  });
+  const stop = observer.subscribe(() => undefined);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    value.store.set("shelf", { version: 1, books: [toJsonMeta(meta("R"))], lastSyncedAt: 42 });
+    value.store.set("prefs", { layout: "list", sort: "notes", tocOpen: false });
+    await value.excerpts.replace({ key: "R", title: "远端书" }, [
+      { externalId: "R:mark", quote: "远端新增" },
+    ]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(current.getState()).toMatchObject({
+      lastSyncedAt: 42,
+      prefs: { layout: "list", sort: "notes" },
+    });
+    expect(observer.getCurrentResult().data?.entries.map(entry => entry.quote)).toEqual([
+      "远端新增",
+    ]);
+    expect(value.context.fetch).not.toHaveBeenCalled();
+    expect(value.store.get("shelf")).toMatchObject({ lastSyncedAt: 42 });
+  } finally {
+    stop();
+    value.lifetime.abort();
+  }
+});
+
+function toJsonMeta(value: Metadata): JsonValue {
+  return JSON.parse(JSON.stringify(value));
+}

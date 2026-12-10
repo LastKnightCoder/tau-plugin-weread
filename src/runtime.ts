@@ -1,10 +1,12 @@
 /**
- * 一次启用的运行时：API Key 与书架缓存（插件私有存储）、连接状态、书架同步与单书笔记。
+ * 一次启用的运行时：本机 API Key 与同步书架缓存、连接状态、书架同步与单书笔记。
  *
  * 划线与想法的事实源是 Tau 摘录（context.excerpts）：同步按书 replace，书从账号消失即整本下架；
  * 插件只缓存书籍元数据与笔记指纹，未连接时单书页从摘录还原笔记。
  */
 
+import { observePluginValue } from "@tau/plugins/storage-observer";
+import { loadLocalApiKey } from "./credentials";
 import { QueryClient } from "@tanstack/react-query";
 import type {
   JsonValue,
@@ -41,6 +43,29 @@ function parsePrefs(value: JsonValue | undefined): Prefs {
       : DEFAULT_PREFS.layout,
     sort: SORTS.includes(raw.sort as ShelfSort) ? (raw.sort as ShelfSort) : DEFAULT_PREFS.sort,
     tocOpen: typeof raw.tocOpen === "boolean" ? raw.tocOpen : DEFAULT_PREFS.tocOpen,
+  };
+}
+
+function parseShelf(raw: JsonValue | undefined): {
+  books: Metadata[];
+  lastSyncedAt: number | null;
+} {
+  if (raw === undefined) return { books: [], lastSyncedAt: null };
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    Array.isArray(raw) ||
+    (raw.version !== undefined && raw.version !== 1) ||
+    !Array.isArray(raw.books) ||
+    raw.books.some(
+      book =>
+        !book || typeof book !== "object" || Array.isArray(book) || typeof book.bookId !== "string"
+    )
+  )
+    throw new Error("书架数据格式或版本无效，原值已保留");
+  return {
+    books: raw.books as unknown as Metadata[],
+    lastSyncedAt: typeof raw.lastSyncedAt === "number" ? raw.lastSyncedAt : null,
   };
 }
 
@@ -177,6 +202,11 @@ export class WeReadRuntime {
   };
   private readonly listeners = new Set<() => void>();
   private validation = 0;
+  private observing = false;
+  private credentialQueue: Promise<unknown> = Promise.resolve();
+  private preferenceWrites = 0;
+  private detailReads = 0;
+  private localRevision = 0;
   private syncingTask: Promise<SyncOutcome | null> | null = null;
   private autoTimer: ReturnType<typeof setTimeout> | undefined;
   private autoRequested = false;
@@ -227,11 +257,11 @@ export class WeReadRuntime {
   /** 读取存储；已有 Key 时校验并后台同步一次 */
   async load(): Promise<void> {
     const [apiKey, shelf, prefs] = await Promise.all([
-      this.context.storage.get(API_KEY),
+      this.credentials(() => loadLocalApiKey(this.context)),
       this.context.storage.get(SHELF_KEY),
       this.context.storage.get(PREFS_KEY),
     ]);
-    const saved = (shelf ?? null) as { books?: Metadata[]; lastSyncedAt?: number | null } | null;
+    const saved = parseShelf(shelf);
     this.set({
       apiKey: typeof apiKey === "string" ? apiKey : "",
       books: Array.isArray(saved?.books) ? saved.books : [],
@@ -239,6 +269,7 @@ export class WeReadRuntime {
       prefs: parsePrefs(prefs),
       loaded: true,
     });
+    this.observeSharedState();
     if (this.state.apiKey && (await this.validate()))
       void this.sync({ silent: true }).catch(error => {
         if (!this.context.signal.aborted) console.error("[weread] 后台同步失败", error);
@@ -271,7 +302,7 @@ export class WeReadRuntime {
   async saveApiKey(value: string): Promise<boolean> {
     const apiKey = value.trim();
     if (/[\r\n]/.test(apiKey)) throw new Error("API Key 格式无效");
-    await this.context.storage.set(API_KEY, apiKey);
+    await this.credentials(() => this.context.secrets.set(API_KEY, apiKey));
     this.set({ apiKey });
     this.queryClient.removeQueries({ queryKey: ["book"] });
     return this.validate();
@@ -279,14 +310,104 @@ export class WeReadRuntime {
 
   /** 偏好先更新界面再保存；保存失败只记日志，下次启用回到上次保存的值 */
   setPrefs(patch: Partial<Prefs>) {
+    this.localRevision++;
     const prefs = { ...this.state.prefs, ...patch };
     this.set({ prefs });
+    this.preferenceWrites++;
     void this.context.storage
       .set(PREFS_KEY, toJson(prefs))
-      .catch(error => console.error("[weread] 保存偏好失败", error));
+      .catch(error => console.error("[weread] 保存偏好失败", error))
+      .finally(() => {
+        this.preferenceWrites--;
+      });
+  }
+
+  private credentials<T>(run: () => Promise<T>): Promise<T> {
+    const task = this.credentialQueue.then(run);
+    this.credentialQueue = task.catch(() => undefined);
+    return task;
+  }
+
+  private observeSharedState() {
+    if (this.observing) return;
+    this.observing = true;
+    this.context.register(
+      observePluginValue(
+        this.context,
+        async () => {
+          if (
+            this.state.syncing ||
+            this.preferenceWrites ||
+            this.detailReads ||
+            this.queryClient.isFetching()
+          )
+            throw new Error("等待本机操作完成");
+          const revision = this.localRevision;
+          await this.credentials(() => loadLocalApiKey(this.context));
+          const [shelf, prefs, sources] = await Promise.all([
+            this.context.storage.get(SHELF_KEY),
+            this.context.storage.get(PREFS_KEY),
+            this.context.excerpts.sources(),
+          ]);
+          const active = this.queryClient
+            .getQueryCache()
+            .findAll({ queryKey: ["book"], type: "active" });
+          const details = await Promise.all(
+            active.map(async query => ({
+              key: query.queryKey,
+              entries: await this.context.excerpts.items(String(query.queryKey[1])),
+            }))
+          );
+          return { shelf, prefs, sources, details, revision };
+        },
+        async snapshot => {
+          if (snapshot.revision !== this.localRevision) throw new Error("本机状态已变化");
+          if (
+            this.state.syncing ||
+            this.preferenceWrites ||
+            this.detailReads ||
+            this.queryClient.isFetching()
+          )
+            throw new Error("等待本机操作完成");
+          const saved = parseShelf(snapshot.shelf);
+          this.set({ ...saved, prefs: parsePrefs(snapshot.prefs) });
+          for (const detail of snapshot.details) {
+            const id = String(detail.key[1]);
+            const meta = this.state.books.find(book => book.bookId === id);
+            const source = snapshot.sources.find(item => item.key === id);
+            const fallback = source
+              ? {
+                  bookId: id,
+                  title: source.title,
+                  author: "",
+                  cover: "",
+                  bookType: 0,
+                  publishTime: "",
+                  lastReadDate: "",
+                  noteCount: source.count,
+                  reviewCount: 0,
+                }
+              : null;
+            const book = meta ?? fallback;
+            this.queryClient.setQueryData(
+              detail.key,
+              book
+                ? ({
+                    notebook: notebookFromEntries(book, detail.entries),
+                    entries: detail.entries,
+                    fresh: false,
+                    error: null,
+                  } satisfies BookDetail)
+                : null
+            );
+          }
+        }
+      )
+    );
   }
 
   private async saveShelf(books: Metadata[], lastSyncedAt: number | null) {
+    this.localRevision++;
     await this.context.storage.set(SHELF_KEY, toJson({ version: 1, books, lastSyncedAt }));
     this.set({ books, lastSyncedAt });
     // 已打开的缺失书籍页面不能在元数据到达后继续缓存空结果。
@@ -479,6 +600,17 @@ export class WeReadRuntime {
 
   /** 单书：已连接时拉最新详情并写回摘录，否则从摘录还原 */
   async loadBook(bookId: string): Promise<BookDetail | null> {
+    this.detailReads++;
+    this.localRevision++;
+    try {
+      return await this.readBook(bookId);
+    } finally {
+      this.detailReads--;
+      this.localRevision++;
+    }
+  }
+
+  private async readBook(bookId: string): Promise<BookDetail | null> {
     const entries = await this.context.excerpts.items(bookId);
     let meta = this.state.books.find(book => book.bookId === bookId);
     if (!meta) {

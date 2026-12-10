@@ -20,7 +20,7 @@ Bring your WeRead bookshelf, highlights, and thoughts into Tau. Passages you sav
 - **Shelf**: The top bar shows your book count, total reading time, and the **Sync** button, with a search icon for titles and authors. Tap `⋯` next to Sync to view the last sync result, run **Full re-sync**, or open **Account & connection** to replace your key. Below that are categories, and the rightmost button lets you filter by status, change sort order, and switch between Covers and List views.
 - **Reading notes**: Below the book title are **Open in WeRead** and **Fetch again**, with more actions under `⋯` such as copying all notes as Markdown. While scrolling, the filter bar stays pinned at the top, and the **Contents** button on the right shows the current chapter and lets you jump to another.
 - **Using notes**: Tap a highlight to make a card, copy the highlight, or copy the highlight and thought together; long-press to select specific words.
-- If you already connected WeRead on desktop and synced your library via cloud sync to mobile, opening WeRead on mobile will already be connected—no need to enter the API Key again.
+- Your shelf and highlights sync with the library. API Keys stay on the current device; connect separately on each phone or computer. Synced shelves and excerpts remain readable without connecting.
 
 ## Syncing
 
