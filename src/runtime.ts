@@ -7,7 +7,7 @@
 
 import { observePluginValue } from "@tau/plugins/storage-observer";
 import { loadLocalApiKey } from "./credentials";
-import { QueryClient } from "@tanstack/react-query";
+import { hashKey, QueryClient } from "@tanstack/react-query";
 import type {
   JsonValue,
   PluginContext,
@@ -254,6 +254,19 @@ export class WeReadRuntime {
     for (const listener of this.listeners) listener();
   }
 
+  private get syncTimeKey() {
+    return JSON.stringify([this.context.pluginId, this.context.workspaceId, "lastSyncedAt"]);
+  }
+
+  private readSyncTime(): number | null {
+    try {
+      const time = Number(globalThis.localStorage?.getItem(this.syncTimeKey));
+      return Number.isSafeInteger(time) && time > 0 ? time : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** 读取存储；已有 Key 时校验并后台同步一次 */
   async load(): Promise<void> {
     const [apiKey, shelf, prefs] = await Promise.all([
@@ -264,8 +277,8 @@ export class WeReadRuntime {
     const saved = parseShelf(shelf);
     this.set({
       apiKey: typeof apiKey === "string" ? apiKey : "",
-      books: Array.isArray(saved?.books) ? saved.books : [],
-      lastSyncedAt: typeof saved?.lastSyncedAt === "number" ? saved.lastSyncedAt : null,
+      books: saved.books,
+      lastSyncedAt: this.readSyncTime() ?? saved.lastSyncedAt,
       prefs: parsePrefs(prefs),
       loaded: true,
     });
@@ -370,7 +383,11 @@ export class WeReadRuntime {
           )
             throw new Error("等待本机操作完成");
           const saved = parseShelf(snapshot.shelf);
-          this.set({ ...saved, prefs: parsePrefs(snapshot.prefs) });
+          this.set({
+            books: saved.books,
+            lastSyncedAt: this.state.lastSyncedAt ?? saved.lastSyncedAt,
+            prefs: parsePrefs(snapshot.prefs),
+          });
           for (const detail of snapshot.details) {
             const id = String(detail.key[1]);
             const meta = this.state.books.find(book => book.bookId === id);
@@ -406,10 +423,17 @@ export class WeReadRuntime {
     );
   }
 
-  private async saveShelf(books: Metadata[], lastSyncedAt: number | null) {
+  private async saveShelf(books: Metadata[]): Promise<Metadata[]> {
+    const current = this.state.books;
+    // 跨端 JSON 的字段顺序可能不同，未定义的可选字段也不会落盘。
+    if (
+      books.length === current.length &&
+      books.every((book, i) => book === current[i] || hashKey([book]) === hashKey([current[i]]))
+    )
+      return current;
     this.localRevision++;
-    await this.context.storage.set(SHELF_KEY, toJson({ version: 1, books, lastSyncedAt }));
-    this.set({ books, lastSyncedAt });
+    await this.context.storage.set(SHELF_KEY, toJson({ version: 1, books }));
+    this.set({ books });
     // 已打开的缺失书籍页面不能在元数据到达后继续缓存空结果。
     void this.queryClient.invalidateQueries({
       predicate: query =>
@@ -418,6 +442,7 @@ export class WeReadRuntime {
         query.state.fetchStatus === "idle" &&
         books.some(book => book.bookId === query.queryKey[1]),
     });
+    return books;
   }
 
   private clearAutoTimer() {
@@ -501,18 +526,39 @@ export class WeReadRuntime {
       if (result.metadataList.length === 0 && cached.length > 0)
         throw new Error("没有获取到任何书籍信息");
       const removed = new Set(result.removedBookIds);
-      let books = mergeMetadata(cached, result.metadataList, removed);
       // 详情补拉最耗请求，先落盘，笔记阶段中断也不必重来
-      await this.saveShelf(books, this.state.lastSyncedAt);
+      const books = await this.saveShelf(mergeMetadata(cached, result.metadataList, removed));
 
       const notes = await this.syncNotes(books, result.noteFingerprints, full, onProgress);
       this.context.signal.throwIfAborted();
-      books = notes.books;
       await this.retireMissingSources(result.presentBookIds, cached);
-      await this.saveShelf(books, Date.now());
+      if (notes.updated.size) {
+        // 拉取笔记期间单书页也可能更新详情，只合入本轮确认的笔记指纹。
+        await this.saveShelf(
+          this.state.books.map(book => {
+            const fingerprint = notes.updated.get(book.bookId);
+            if (!fingerprint) return book;
+            return {
+              ...book,
+              synckeys: {
+                ...book.synckeys,
+                highlights: fingerprint.sort,
+                reviews: fingerprint.count,
+              },
+            };
+          })
+        );
+      }
+      this.context.signal.throwIfAborted();
+      const lastSyncedAt = Date.now();
+      try {
+        globalThis.localStorage?.setItem(this.syncTimeKey, String(lastSyncedAt));
+      } catch {
+        // 本机存储不可用时仅保留本次会话的时间，避免为显示时间写入共享书架。
+      }
       const failed = result.failedBookIds.length + notes.failed;
       const outcome = { total: books.length, updated: result.requested - failed, failed };
-      this.set({ lastOutcome: outcome });
+      this.set({ lastOutcome: outcome, lastSyncedAt });
       await this.queryClient.invalidateQueries({ queryKey: ["book"] }, { cancelRefetch: false });
       return outcome;
     } finally {
@@ -526,7 +572,7 @@ export class WeReadRuntime {
     fingerprints: Record<string, NoteFingerprint>,
     full: boolean,
     onProgress?: (progress: { completed: number; total: number }) => void
-  ): Promise<{ books: Metadata[]; failed: number }> {
+  ): Promise<{ updated: Map<string, NoteFingerprint>; failed: number }> {
     const { fetch } = planNoteSync(
       books.map(metaData => ({ metaData, ...emptyNotes })),
       fingerprints,
@@ -540,20 +586,13 @@ export class WeReadRuntime {
     const clear = books
       .filter(meta => !fingerprints[meta.bookId] && (counts.get(meta.bookId) ?? 0) > 0)
       .map(meta => meta.bookId);
-    const remember = (bookId: string, fingerprint: NoteFingerprint) => {
-      const meta = byId.get(bookId);
-      if (meta)
-        byId.set(bookId, {
-          ...meta,
-          synckeys: { ...meta.synckeys, highlights: fingerprint.sort, reviews: fingerprint.count },
-        });
-    };
+    const updated = new Map<string, NoteFingerprint>();
 
     for (const bookId of clear) {
       const meta = byId.get(bookId);
       if (!meta) continue;
       await this.context.excerpts.replace(sourceOf(meta), []);
-      remember(bookId, { sort: 0, count: 0 });
+      updated.set(bookId, { sort: 0, count: 0 });
     }
 
     let completed = 0;
@@ -569,7 +608,7 @@ export class WeReadRuntime {
           const items = expandWeReadExcerpts(bookId, notes.chapterHighlights);
           if (items.length || !(counts.get(bookId) ?? 0)) {
             await this.context.excerpts.replace(sourceOf(meta), items);
-            remember(bookId, fingerprints[bookId]);
+            updated.set(bookId, fingerprints[bookId]);
           }
         } catch (error) {
           if (this.context.signal.aborted) throw error;
@@ -581,7 +620,7 @@ export class WeReadRuntime {
       }
     };
     await Promise.all(Array.from({ length: NOTE_SYNC_CONCURRENCY }, worker));
-    return { books: books.map(meta => byId.get(meta.bookId) ?? meta), failed };
+    return { updated, failed };
   }
 
   /** 书架与笔记本里都不再有的书：它的摘录整本下架（软删除，书回来时原样复位） */
@@ -636,9 +675,10 @@ export class WeReadRuntime {
     try {
       const fetched = await this.client.fetchNotebookDetail({ metaData: meta, ...emptyNotes });
       // 详情带回最新元数据；笔记指纹归书架同步维护
-      const updated = { ...fetched.metaData, synckeys: meta.synckeys };
+      const latest = this.state.books.find(book => book.bookId === bookId);
+      const updated = { ...fetched.metaData, synckeys: latest?.synckeys };
       const books = mergeMetadata(this.state.books, [updated], new Set());
-      await this.saveShelf(books, this.state.lastSyncedAt);
+      await this.saveShelf(books);
       const notebook = preferNonEmpty(cached, { ...fetched, metaData: updated });
       if (hasNotes(fetched)) {
         await this.context.excerpts.replace(

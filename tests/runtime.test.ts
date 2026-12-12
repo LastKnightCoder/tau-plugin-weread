@@ -193,6 +193,71 @@ describe("WeReadRuntime", () => {
     expect(value.queryClient.getQueryState(["book", "A", "valid"])?.isInvalidated).toBe(true);
   });
 
+  it("旧书架连续前台刷新只更新本机时间，重开和远端刷新都不回写整份书架", async () => {
+    // 旧版每次回到前台都会为同一份书架产生两条接近 1 MB 的增量。
+    vi.useFakeTimers();
+    vi.stubGlobal("window", new EventTarget());
+    const local = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => local.get(key) ?? null,
+      setItem: (key: string, value: string) => local.set(key, value),
+    });
+    const f = fakeContext();
+    const book = meta("A", { synckeys: { progress: 5, reviews: 0 } });
+    const original = { version: 1, books: [toJsonMeta(book)], lastSyncedAt: 42 };
+    f.store.set("shelf", original);
+    const current = new WeReadRuntime(f.context);
+    await current.load();
+    expect(current.getState().lastSyncedAt).toBe(42);
+    vi.spyOn(current.client, "validateSession").mockResolvedValue();
+    await current.saveApiKey("key");
+    const request = vi.spyOn(current.client, "syncMetadata").mockResolvedValue({
+      ...emptyMetadata,
+      metadataList: [meta("A", { archiveName: undefined, synckeys: { reviews: 0, progress: 5 } })],
+      presentBookIds: ["A"],
+    });
+    const writes = vi.spyOn(f.context.storage, "set");
+    for (let i = 0; i < 2; i++) {
+      resume();
+      await vi.advanceTimersByTimeAsync(800);
+      expect(current.getState().lastSyncedAt).toBe(Date.now());
+    }
+    const last = Date.now();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(writes).not.toHaveBeenCalled();
+    expect(f.store.get("shelf")).toEqual(original);
+    f.store.set("shelf", { ...original, books: [toJsonMeta(meta("R"))], lastSyncedAt: 99 });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(current.getState().books[0].bookId).toBe("R");
+    expect(current.getState().lastSyncedAt).toBe(last);
+    await current.saveApiKey("");
+    f.lifetime.abort();
+    const reopened = new WeReadRuntime({ ...f.context, signal: fakeContext().context.signal });
+    await reopened.load();
+    expect(reopened.getState().lastSyncedAt).toBe(last);
+    const other = new WeReadRuntime({ ...fakeContext().context, workspaceId: "other" });
+    await other.load();
+    expect(other.getState().lastSyncedAt).toBeNull();
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("书架变化才保存，笔记阶段中断仍保留已拉取的详情并可重试", async () => {
+    const book = meta("A");
+    vi.spyOn(runtime.client, "syncMetadata").mockResolvedValue({
+      ...emptyMetadata,
+      metadataList: [book],
+      presentBookIds: ["A"],
+    });
+    const writes = vi.spyOn(fake.context.storage, "set");
+    fake.excerpts.sources.mockRejectedValueOnce(new Error("中断"));
+    await expect(runtime.sync()).rejects.toThrow("中断");
+    expect(fake.store.get("shelf")).toEqual({ version: 1, books: [book] });
+    expect(runtime.getState().lastSyncedAt).toBeNull();
+    await runtime.sync();
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(runtime.getState().lastSyncedAt).toBeGreaterThan(0);
+  });
+
   it("自动同步失败会释放在途状态，下次恢复可以重试且不产生未处理拒绝", async () => {
     const { value, metadata } = await foregroundRuntime();
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -349,6 +414,28 @@ describe("WeReadRuntime", () => {
     expect(runtime.getState().books.map(book => book.bookId)).toEqual(["A", "B"]);
     expect(runtime.getState().books[0].synckeys).toMatchObject({ highlights: 10, reviews: 1 });
     expect((fake.store.get("shelf") as { books: unknown[] }).books).toHaveLength(2);
+  });
+
+  it("拉取笔记期间打开单书，保存新指纹时保留最新详情", async () => {
+    const book = meta("A");
+    vi.spyOn(runtime.client, "syncMetadata").mockResolvedValue({
+      ...emptyMetadata,
+      metadataList: [book],
+      presentBookIds: ["A"],
+      noteFingerprints: { A: { sort: 11, count: 1 } },
+    });
+    vi.spyOn(runtime.client, "fetchNotebookDetail").mockResolvedValue({
+      metaData: meta("A", { title: "更新的书名" }),
+      ...notes([]),
+    });
+    vi.spyOn(runtime.client, "fetchNotes").mockImplementation(async () => {
+      await runtime.loadBook("A");
+      return notes([chapter("bm1", "甲")]);
+    });
+    await runtime.sync();
+    expect(fake.store.get("shelf")).toMatchObject({
+      books: [{ title: "更新的书名", synckeys: { highlights: 11, reviews: 1 } }],
+    });
   });
 
   it("拉回为空而 Tau 已有摘录时视为限流：不清空、不记指纹", async () => {

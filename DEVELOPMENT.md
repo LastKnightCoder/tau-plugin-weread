@@ -25,7 +25,7 @@ tag也可不带v前缀，版本必须与两个文件一致；预发布版本自�
 
 - 划线与想法的事实源是 Tau 摘录：同步按书调用 `context.excerpts.replace`，书从账号消失即整本软删除，回来时原样复位、引用不变。
 - `externalId` 为 `bookId:bookmarkId` / `bookId:review:reviewId`，引文规范化与「同 range 想法并入划线」的口径与插件化之前一致（`src/excerpts.ts`，`tests/excerpts.test.ts` 守护）。改动会让旧摘录被软删除、引用失效。
-- 插件私有存储（按工作区）：`apiKey`、`shelf`（书籍元数据与同步指纹）、`prefs`（书架排布、排序、目录开合）。整书书评与无原文的章节想法不进摘录，只在已连接时从网关读取展示。
+- 工作区共享存储包括 `shelf`（书籍元数据与同步指纹）和 `prefs`（书架排布、排序、目录开合）。`apiKey` 使用本机凭据存储，`lastSyncedAt` 按插件和工作区保存在本机 `localStorage`，首次读取兼容旧书架中的时间。整书书评与无原文的章节想法不进摘录，只在已连接时从网关读取展示。
 
 ## 开发
 
