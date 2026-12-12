@@ -1,6 +1,6 @@
 # 兼容性与开发验证
 
-当前依赖 SDK 0.63.0、UI 0.7.1；插件版本与最低客户端版本以 manifest.json 为准。使用格式 3，声明 desktop、android、ios；保留插件 ID、原有数据字段与功能，统一安装包协议。
+当前依赖 SDK 0.78.0、UI 0.10.0；插件版本与最低客户端版本以 manifest.json 为准。使用格式 3，声明 desktop、android、ios；保留插件 ID、原有数据字段与功能，统一安装包协议。
 
 ## 平台边界
 
@@ -8,7 +8,7 @@
 
 手机依赖宿主提供 `excerpts`（register / replace / sources / items 与 open 跳转）、`materials.actions` 的「转为卡片」、插件页里的 `window.open` 外链与 `navigator.clipboard` 写入。android / ios 的 `minAppVersion` 填首个提供这些能力的手机版本，发布前按实际版本核对。
 
-跨端能力以[官方 API 支持矩阵](https://github.com/LastKnightCoder/tau-plugin-template/blob/main/docs/api-support.md)为准。手机与桌面使用同一插件 ID 与同一安装包，节点 type 和历史数据保持兼容。
+跨端能力以[官方 API 支持矩阵](https://github.com/LastKnightCoder/tau-plugin-template/blob/main/docs/portability.md)为准。手机与桌面使用同一插件 ID 与同一安装包，节点 type 和历史数据保持兼容。
 
 ## 验证与发布
 
