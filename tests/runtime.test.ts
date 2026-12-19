@@ -296,6 +296,30 @@ describe("WeReadRuntime", () => {
     expect(value.getState().syncing).toBe(false);
   });
 
+  it("后台加载等回到前台再同步，已开始的同步切走后仍保存结果", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", new EventTarget());
+    const context = fakeContext();
+    context.store.set("apiKey", "key");
+    const value = new WeReadRuntime(context.context);
+    vi.spyOn(value.client, "validateSession").mockResolvedValue();
+    let finish!: (value: typeof emptyMetadata) => void;
+    const metadata = vi.spyOn(value.client, "syncMetadata").mockImplementation(
+      () => new Promise(resolve => { finish = resolve; })
+    );
+    window.dispatchEvent(new Event("tau:app-background"));
+    await value.load();
+    expect(metadata).not.toHaveBeenCalled();
+    resume();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(value.getState().syncing).toBe(true);
+    window.dispatchEvent(new Event("tau:app-background"));
+    finish(emptyMetadata);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(value.getState().lastOutcome).toEqual({ total: 0, updated: 0, failed: 0 });
+    expect(metadata).toHaveBeenCalledOnce();
+  });
+
   it("离开前台或停用会清掉防抖与监听，不启动迟到同步", async () => {
     const { context, metadata } = await foregroundRuntime();
     resume();
@@ -624,3 +648,19 @@ it("远端书架、偏好和已打开摘录刷新只读本库，不触发外部�
 function toJsonMeta(value: Metadata): JsonValue {
   return JSON.parse(JSON.stringify(value));
 }
+
+it("原生先切后台再启用插件，页面可见也等回到前台再观察摘录", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", new EventTarget());
+  const {context, excerpts} = fakeContext();
+  let foreground = false;
+  Object.assign(context, {environmentChanges: {isForeground: () => foreground}});
+  const value = new WeReadRuntime(context);
+  await value.load();
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(excerpts.sources).not.toHaveBeenCalled();
+  foreground = true;
+  window.dispatchEvent(new Event("tau:app-foreground"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(excerpts.sources).toHaveBeenCalled();
+});

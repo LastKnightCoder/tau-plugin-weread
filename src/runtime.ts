@@ -211,20 +211,38 @@ export class WeReadRuntime {
   private autoTimer: ReturnType<typeof setTimeout> | undefined;
   private autoRequested = false;
   private autoDraining = false;
-  private foreground = typeof document === "undefined" || document.visibilityState !== "hidden";
+  private foreground: boolean;
 
   constructor(readonly context: PluginContext) {
     this.client = new WeReadClient({ fetch: context.fetch, getApiKey: () => this.state.apiKey });
+    const visible = () => {
+      const source = context.environmentChanges;
+      return (typeof document === "undefined" || document.visibilityState !== "hidden") &&
+        (!source || !("isForeground" in source) || typeof source.isForeground !== "function" || source.isForeground());
+    };
+    this.foreground = visible();
     const resume = () => {
+      if (!visible()) return;
       this.foreground = true;
-      this.requestAutoSync();
+      if (this.state.loaded) this.observeSharedState();
+      if (this.state.loaded && this.state.apiKey && this.state.connection === "none") {
+        void this.validate().then(valid => {
+          if (valid) this.requestAutoSync();
+        });
+      } else this.requestAutoSync();
     };
     const background = () => {
       this.foreground = false;
       this.autoRequested = false;
       this.clearAutoTimer();
     };
+    const visibility = () => {
+      if (!visible()) background();
+      else if (!this.foreground) resume();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", visibility);
     const dispose = () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", visibility);
       if (typeof window !== "undefined") {
         window.removeEventListener("tau:app-foreground", resume);
         window.removeEventListener("tau:app-background", background);
@@ -282,8 +300,8 @@ export class WeReadRuntime {
       prefs: parsePrefs(prefs),
       loaded: true,
     });
-    this.observeSharedState();
-    if (this.state.apiKey && (await this.validate()))
+    if (this.foreground) this.observeSharedState();
+    if (this.foreground && this.state.apiKey && (await this.validate()) && this.canAutoSync())
       void this.sync({ silent: true }).catch(error => {
         if (!this.context.signal.aborted) console.error("[weread] 后台同步失败", error);
       });

@@ -24,6 +24,7 @@ Bring your WeRead bookshelf, highlights, and thoughts into Tau. Passages you sav
 
 ## Syncing
 
+- A sync already in progress can continue in the background. New automatic syncs wait until you return to the app.
 - Returning the app to the foreground triggers an automatic incremental sync silently without a success toast. Repeated resume events are coalesced, and returning again mid-sync schedules one follow-up pass after the current round finishes. Disabling the plugin stops automatic sync.
 
 - Normally, clicking **Sync** in the upper-right corner of the shelf is all you need—it only updates newly added books and those recently read or annotated, so it runs fast.
