@@ -13,7 +13,7 @@ git push origin HEAD
 git push origin "v$version"
 ```
 
-tag也可不带v前缀，版本必须与两个文件一致；预发布版本自动标记为Pre-release。Actions失败可重跑，已有Release会更新同名ZIP。已发布版本不要移动tag，代码修复应提高版本再发布。仓库需启用Actions并允许contents:write。Git远程统一使用SSH；该流程不自动提交插件中心审核或更新客户端固定产物。
+tag也可不带v前缀，版本必须与两个文件一致；预发布版本自动标记为Pre-release。Actions失败可重跑，已有Release会更新同名ZIP。已发布版本不要移动tag，代码修复应提高版本再发布。仓库需启用Actions并允许contents:write。Git远程统一使用SSH。正式版发布后，工作流会自动向 Tau 插件中心提交 ZIP，不更新客户端固定产物。
 
 插件 ID `weread`。连接微信读书官方 API Key，读取书架，查看划线与想法，并把它们同步为 Tau 摘录（可搜索、引用、转卡片 / 问题）。只依赖公开 SDK（`@tau/plugins`、`@tau/ui`），构建脚本拒绝打包仓库内部源码。
 
